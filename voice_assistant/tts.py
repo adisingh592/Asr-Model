@@ -28,6 +28,7 @@ class TTSEngine:
         self.volume = volume
         self.queue = queue.Queue()
         self.is_running = True
+        self.is_speaking = False
         self.engine = None
         self.on_speech_started: Optional[Callable[[str], None]] = None
         self.on_speech_finished: Optional[Callable[[str], None]] = None
@@ -63,6 +64,7 @@ class TTSEngine:
             if not text:
                 continue
 
+            self.is_speaking = True
             if self.on_speech_started:
                 try:
                     self.on_speech_started(text)
@@ -102,6 +104,7 @@ class TTSEngine:
                 except Exception as e:
                     print(f"[TTS] Native Windows speech fallback error: {e}")
 
+            self.is_speaking = False
             if self.on_speech_finished:
                 try:
                     self.on_speech_finished(text)
@@ -110,10 +113,23 @@ class TTSEngine:
 
             self.queue.task_done()
 
-    def speak(self, text: str):
-        """Queues text to be spoken asynchronously without blocking caller."""
+    def speak(self, text: str, block: bool = False):
+        """Queues text to be spoken asynchronously. If block=True, waits until finished."""
         if text and text.strip():
             self.queue.put(text.strip())
+            if block:
+                self.wait_until_done()
+
+    def wait_until_done(self, timeout: float = 12.0):
+        """Waits until all pending speech in the queue has been spoken."""
+        t0 = time.time()
+        # Wait for queue items to be consumed
+        while not self.queue.empty() and (time.time() - t0 < timeout):
+            time.sleep(0.05)
+        # Wait for current active speech to finish
+        while self.is_speaking and (time.time() - t0 < timeout):
+            time.sleep(0.05)
+        time.sleep(0.15)  # brief safety buffer for audio device settling
 
     def stop(self):
         """Stops the speech worker thread."""

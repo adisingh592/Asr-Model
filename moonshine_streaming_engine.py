@@ -48,6 +48,7 @@ class MoonshineStreamingEngine:
         self.stream = self.transcriber.create_stream()
         self.stream.start()
         self.last_partial_text = ""
+        self.final_transcripts.clear()
         self.audio_accumulator.clear()
 
         def handle_event(event):

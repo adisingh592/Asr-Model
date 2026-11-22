@@ -141,7 +141,7 @@ stateDiagram-v2
     }
 
     state WhisperBuffering {
-        [*] --> AccumulateSpeech: Retain pre-roll + capture 3.5s audio
+        [*] --> AccumulateSpeech: Retain pre-roll + capture until pause (12s max)
         AccumulateSpeech --> ApplyDSPFilter: Butterworth 4th-order bandpass
         ApplyDSPFilter --> ExtractFeatures: Hugging Face 128 Mel bins
         ExtractFeatures --> ONNXInference: Multithreaded Encoder-Decoder
@@ -157,10 +157,10 @@ stateDiagram-v2
 1. **Edge Audio Acquisition**: The ESP32-S3 reads 32-bit I2S data from the INMP441 microphone over DMA, applies bit-shift downscaling and a 2x digital volume boost to form 16 kHz 16-bit mono PCM, and streams the raw bytes over TCP.
 2. **Buffer Ingestion & Visual Feedback**: The host TCP server receives the audio in 1024-byte chunks, updates an ASCII RMS audio activity meter, and manages a 1.0-second rolling circular buffer (32,000 bytes).
 3. **Standby KWS Wake Word Inference**: Every 60 ms, the 1.0-second window is transformed into 40-band Log-Mel spectrogram features and passed through the `KhusKhus-KWS` neural network.
-4. **Wake Event Trigger**: When the confidence score for `"khus khus"` reaches or exceeds **0.40** (40%), the server triggers the wake state, captures the pre-roll audio, and requests an ASR engine selection.
+4. **Wake Event Trigger**: When the confidence score for `"khus khus"` reaches or exceeds the configurable `KWS_THRESHOLD` (default **0.40**), the server triggers the wake state and preserves the pre-roll audio. Choose an operating mode once at server startup.
 5. **ASR Dispatch**:
    - **Moonshine Streaming Voice**: Immediate continuous streaming with sub-100 ms chunk latency and partial hypothesis updates emitted to the terminal in real time.
-   - **Whisper Large-v3-Turbo**: Captures a ~3.5s command window, passes the audio through a 4th-order Butterworth bandpass filter (90 Hz – 7500 Hz), extracts 128 Mel channels, and runs high-precision multi-threaded ONNX inference with anti-hallucination suppression.
+   - **Voice Assistant / Whisper**: Captures speech through a short pause (12 seconds maximum). Whisper applies a 4th-order Butterworth bandpass filter and extracts 128 Mel channels before inference.
 6. **Telemetry & Logging**: Detailed metrics (feature extraction time, model inference time, decoding time, total latency, duration, and RTF) are printed to the console and appended to `live_transcript_log.txt`.
 
 ---
@@ -217,6 +217,7 @@ The INMP441 is an omnidirectional MEMS microphone with an internal 24-bit I2S an
   [Softmax Activation]        P(wake_word) = Softmax(logits)[0]
   ```
 * **Performance**: Runs in **0.09 ms on CPU** with 99.77% validation accuracy. Pre-exported C arrays (`khuskhus_kws_model_data.h`) and INT8 TFLite models are available for microcontrollers.
+* **Speaker coverage**: Validation accuracy only describes the data used in that validation split. To reliably trigger for different people and both microphone types, the wake-word model must be trained and evaluated with diverse speakers and recordings from both microphones; this repository contains the trained checkpoint but not a multi-speaker training dataset or training script.
 
 ### 4. Dual ASR Engines (Moonshine vs. Whisper Turbo)
 
@@ -234,8 +235,9 @@ flowchart TD
     MS_Events -->|LineCompleted| MS_Final[Final Segment + RTF Telemetry]
 
     %% Whisper Branch
-    Selection -->|Option 2| WH[Whisper Large-v3-Turbo]
-    WH --> WH_Buf[Capture 3.5s Audio Buffer + Pre-roll]
+    Selection -->|Option 2| VA[Voice Assistant: Moonshine STT + Groq]
+    Selection -->|Option 3| WH[Whisper Large-v3-Turbo]
+    WH --> WH_Buf[Capture Speech Until Pause + Pre-roll]
     WH_Buf --> WH_DSP[Butterworth 4th-Order Bandpass: 90Hz - 7.5kHz]
     WH_DSP --> WH_Gate[Adaptive Noise Gating]
     WH_Gate --> WH_Feat[HF Audio Processor: 128 Mel Bins]
@@ -392,11 +394,13 @@ Connect the **INMP441 MEMS microphone** module to the **ESP32-S3** board as foll
 
 ### 3. Running the Server
 
-Start the host server listener:
+Start the host server and choose the post-wake mode when prompted:
 
 ```bash
 python server.py
 ```
+
+By default, `server.py` starts the laptop microphone client automatically. Select one of the three modes at startup, then say **"Khus Khus"** to activate it. Use `python server.py --source esp32` when streaming from the ESP32-S3 instead. Only one microphone client can be active at a time. Use `python server.py --mode moonshine`, `--mode assistant`, or `--mode whisper` to skip the mode prompt.
 
 Initialization output:
 ```text
@@ -416,14 +420,15 @@ Initialization output:
 =================================================================
    ASR & KWS Server Running on 0.0.0.0:8766
    Trained Wake Model : KhusKhus-KWS (best_model.pth)
-   Dual ASR Engines   : [1] Moonshine Streaming Tiny  [2] Whisper Large-v3-Turbo
-   Ready and waiting for ESP32 connection...
+   Operating Modes    : [1] Moonshine  [2] Voice Assistant  [3] Whisper
+   Audio source       : laptop
+   Ready and waiting for audio...
 =================================================================
 ```
 
 ### 4. Operational Execution
 
-1. Power on the ESP32-S3. The board connects to your Wi-Fi and connects to TCP port `8766`.
+1. By default, the laptop mic connects automatically. For ESP32, start with `python server.py --source esp32`, then power on the board and connect it to the same Wi-Fi network as the host.
 2. The server displays a live dynamic ASCII audio meter:
    ```text
    [Standby - Say "Khus Khus"] Mic: [####------]  Wake:  2.1% | Latency:  0.1ms
@@ -434,27 +439,19 @@ Initialization output:
    #################################################################
      ⚡ [WAKE WORD DETECTED!] "KHUS KHUS"
      📅 Detection Timestamp  : 2026-11-18 23:30:15.120
-     ⏱️ KWS Inference Latency : 0.09 ms
+     ⏱️ KWS Inference Latency : measured per window
      📊 Confidence Score     : 97.4%
    #################################################################
 
    ==================================================
      ⚡ WAKE WORD DETECTED: "Khus Khus"
    ==================================================
-   Select ASR Model for Command Transcription:
-     [1] Moonshine Streaming Tiny
-     [2] Whisper Large-v3-Turbo
-   --------------------------------------------------
-   Enter choice (1 or 2):
    ```
-5. Choose your operating mode:
-   * **[1] Moonshine Streaming ASR**: Speak continuously; transcripts stream live onto the screen.
-   * **[2] Voice AI Assistant**: Ask questions (e.g. *"What is the weather in Delhi?"*, *"What time is it?"*) and hear spoken answers.
-   * **[3] Whisper Large-v3-Turbo**: Speak a command; the server buffers ~3.5 seconds of audio and transcribes with high acoustic precision.
+5. Choose the mode once when the server starts. After wake, **Moonshine** streams transcripts, **Voice Assistant** records your question until a short pause (up to 12 seconds) and answers it, and **Whisper** transcribes the captured speech.
 
-### 5. Testing with Laptop Microphone (No ESP32 Required)
+### 5. Laptop Microphone (No ESP32 Required)
 
-You can test the entire voice assistant pipeline directly on your laptop without needing the ESP32 connected:
+The laptop microphone is started automatically by `python server.py`; no separate client command is required. To list available devices, stop the server and run `python test_client.py --list`. Use `python server.py --source esp32` when you want to use the ESP32 instead. The server accepts one microphone stream at a time.
 
 ```bash
 # 1. Direct Voice Test (Press Enter, speak question, hear spoken answer)
@@ -476,7 +473,7 @@ python test_voice_assistant.py --mode diag
 | **Primary Role** | Wake-word detection (*"Khus Khus"*) | Low-latency continuous streaming ASR | High-accuracy command transcription |
 | **Model Architecture** | 1D Depthwise-Separable CNN | Transformer streaming encoder-decoder | 800M Distilled Seq2Seq Transformer |
 | **Model Size / Weights** | ~85 KB (`best_model.pth` / INT8) | ~120 MB | ~3.2 GB (ONNX FP32/FP16) |
-| **Input Format** | 40 Log-Mel bins (1.0s window) | 16 kHz PCM (100ms chunks) | 128 Log-Mel bins (3.5s window) |
+| **Input Format** | 40 Log-Mel bins (1.0s window) | 16 kHz PCM (100ms chunks) | 128 Log-Mel bins (voice activity bounded capture) |
 | **Inference Latency** | **0.09 ms** (CPU pass) | **< 100 ms** per chunk | **150 – 250 ms** total ASR latency |
 | **Real-Time Factor (RTF)** | < 0.001x | 0.05 – 0.15x | 0.04 – 0.08x |
 | **Accuracy / Quality** | **99.77% Val Acc (F1: 1.00)** | Optimized for conversational English | State-of-the-art multilingual WER |

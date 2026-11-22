@@ -13,7 +13,7 @@ const char *WIFI_SSID = "ME'S Pixel 7";
 const char *WIFI_PASSWORD = "12345678";
 
 // Server Configuration (Laptop IP running server.py)
-const char *SERVER_IP = "10.229.34.701";
+const char *SERVER_IP = "192.168.1.100"; // Replace with the laptop's IPv4 address
 const uint16_t SERVER_PORT = 8766;
 
 // Confirmed working I2S pins for INMP441

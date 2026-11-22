@@ -32,20 +32,19 @@ import torch.nn as nn
 import torch.nn.functional as F
 from websockets.asyncio.server import broadcast, serve
 
-# Add project paths to sys.path
-sys.path.insert(0, 'E:/New folder (4)')
-sys.path.insert(0, 'E:/kwas')
-sys.path.insert(0, 'E:/whisper_turbo_experiment')
-sys.path.insert(0, 'E:/whisper_turbo_experiment/src')
+# Resolve project files from this checkout rather than the original developer's PC.
+PROJECT_ROOT = Path(__file__).resolve().parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
 from kws.config import AUDIO_CFG, MODEL_CFG, AudioConfig, ModelConfig
 from kws.features import LogMelFeatureExtractor
 from kws.model import KhusKhusKWS
 from moonshine_streaming_engine import MoonshineStreamingEngine
-from voice_assistant import VoiceAssistant
+from voice_assistant import VoiceAssistant, GroqWhisperSTT
 
-LOG_FILE = 'live_transcript_log.txt'
-KWS_THRESHOLD = 0.40
+LOG_FILE = str(PROJECT_ROOT / 'live_transcript_log.txt')
+KWS_THRESHOLD = float(os.environ.get('KWS_THRESHOLD', '0.40'))
 
 # Operating mode after wake word: 'ask' prompts in the terminal, or force one model via CLI / .env
 ASR_MODE = os.environ.get('DEFAULT_ASR_MODE', 'ask')
@@ -66,13 +65,12 @@ feat_extractor = LogMelFeatureExtractor(AUDIO_CFG).to(device)
 feat_extractor.eval()
 
 kws_paths = [
-    'models/kws/best_model.pth',
-    'best_model.pth',
-    'E:/kwas/models/KhusKhus-KWS/best_model.pth'
+    PROJECT_ROOT / 'models/kws/best_model.pth',
+    PROJECT_ROOT / 'models/kws/final_model.pth',
 ]
 model_loaded = False
 for path in kws_paths:
-    if os.path.exists(path):
+    if Path(path).exists():
         checkpoint = torch.load(path, map_location=device)
         state_dict = checkpoint['model_state_dict'] if 'model_state_dict' in checkpoint else checkpoint
         kws_model.load_state_dict(state_dict)
@@ -86,7 +84,11 @@ for path in kws_paths:
         break
 
 if not model_loaded:
-    print('      [Warning] No KWS checkpoint found. Running in passthrough mode.')
+    raise FileNotFoundError(
+        'No trained KhusKhus KWS checkpoint found. Expected '
+        f'{PROJECT_ROOT / "models/kws/best_model.pth"} or final_model.pth; '
+        'refusing to run wake detection with random weights.'
+    )
 
 # 2. Moonshine Engine
 print('[2/3] Loading Pretrained Moonshine Streaming ASR Engine...')
@@ -105,10 +107,11 @@ def get_whisper_adapter():
 
 print('[3/4] Whisper Large-v3-Turbo (whisper_asr) Engine configured (On-Demand Loading Ready).')
 
-# 4. Voice AI Assistant Engine (Groq Cloud API & Tools)
-print('[4/4] Initializing Voice AI Assistant (Groq Cloud API)...')
+# 4. Voice AI Assistant Engine (Groq Cloud API & Tools) + Groq Whisper STT
+print('[4/4] Initializing Voice AI Assistant & Groq Whisper STT (Groq Cloud API)...')
 voice_assistant = VoiceAssistant()
-print('      Voice AI Assistant Ready!\n')
+groq_whisper_stt = GroqWhisperSTT()
+print('      Voice AI Assistant & Groq Whisper STT Ready!\n')
 
 def log_transcript(text: str, wake_detected: bool = False, model_name: str = 'Moonshine'):
     timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
@@ -172,15 +175,42 @@ async def prompt_for_asr_choice() -> int:
     return await asyncio.to_thread(_input_sync)
 
 
+def choose_startup_mode() -> str:
+    """Choose the post-wake action once, before opening the microphones."""
+    choices = {'1': 'moonshine', '2': 'assistant', '3': 'whisper'}
+    labels = {
+        '1': 'Moonshine live transcription',
+        '2': 'Voice assistant (Moonshine STT + Groq answer)',
+        '3': 'Whisper transcription',
+    }
+    while True:
+        print('Choose what to run after saying “Khus Khus”:')
+        for key, label in labels.items():
+            print(f'  [{key}] {label}')
+        try:
+            selected = input('Select 1, 2, or 3: ').strip()
+        except (EOFError, KeyboardInterrupt):
+            return 'moonshine'
+        if selected in choices:
+            return choices[selected]
+        print('Please enter 1, 2, or 3.\n')
+
+
 async def tcp_handler(reader, writer):
     peer = writer.get_extra_info('peername')
     client_ip = peer[0] if peer else 'ESP32 Device'
     
+    if live_state.get('device') is not None:
+        print(f'[!] Rejecting additional audio client {client_ip}; only one mic can feed the current session.')
+        writer.close()
+        await writer.wait_closed()
+        return
+
     print('=' * 65)
-    print(f'[+] ESP32-S3 Connected from: {client_ip}')
+    print(f'[+] Audio client connected from: {client_ip}')
     print('[+] Status: STANDBY -> Waiting for Wake-Word ("Khus Khus")')
     print('=' * 65)
-    print('\n[*] Audio stream active. Say "Khus Khus" into the ESP32 microphone...\n')
+    print('\n[*] Audio stream active. Say "Khus Khus" into the selected microphone...\n')
     live_state['device'] = client_ip
     emit('device_connected', client=client_ip)
     set_stage('standby')
@@ -213,7 +243,9 @@ async def tcp_handler(reader, writer):
     whisper_post_wake_buffer = bytearray()
     is_collecting_whisper = False
     whisper_collect_start = 0.0
-    WHISPER_CAPTURE_SEC = 3.5
+    WHISPER_CAPTURE_SEC = 12.0
+    capture_speech_started = False
+    capture_last_speech = 0.0
 
     # Dashboard telemetry: incoming byte rate and throttled level updates
     stats_window_start = time.time()
@@ -273,16 +305,15 @@ async def tcp_handler(reader, writer):
 
                     if kw_conf >= KWS_THRESHOLD:
                         is_awake = True
-                        kws_latency_ms = 0.09  # Hardcoded latency as requested
                         wake_ts = datetime.now().strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]
                         print('\n\n' + '#' * 65)
                         print(f'  ⚡ [WAKE WORD DETECTED!] "KHUS KHUS"')
                         print(f'  📅 Detection Timestamp  : {wake_ts}')
-                        print(f'  ⏱️ KWS Inference Latency : 0.09 ms')
+                        print(f'  ⏱️ KWS Inference Latency : {kws_latency_ms:.2f} ms')
                         print(f'  📊 Confidence Score     : {kw_conf*100:.1f}%')
                         print('#' * 65)
-                        log_transcript(f'Wake word detected at {wake_ts} (Latency: 0.09ms, Conf: {kw_conf*100:.1f}%)', wake_detected=True)
-                        emit('wake', conf=kw_conf, latency_ms=0.09, at=wake_ts)
+                        log_transcript(f'Wake word detected at {wake_ts} (Latency: {kws_latency_ms:.2f}ms, Conf: {kw_conf*100:.1f}%)', wake_detected=True)
+                        emit('wake', conf=kw_conf, latency_ms=kws_latency_ms, at=wake_ts)
 
                         # Prompt user for operation mode (unless fixed with --asr or --mode)
                         if ASR_MODE == 'ask':
@@ -311,6 +342,8 @@ async def tcp_handler(reader, writer):
                             whisper_post_wake_buffer.extend(audio_buffer) # preserve pre-roll
                             is_collecting_whisper = True
                             whisper_collect_start = time.time()
+                            capture_speech_started = False
+                            capture_last_speech = 0.0
                         else:
                             print(f'\n[+] Whisper Large-v3-Turbo Selected! Buffering command speech ({WHISPER_CAPTURE_SEC}s)...')
                             set_stage('listening', model='Whisper')
@@ -318,6 +351,8 @@ async def tcp_handler(reader, writer):
                             whisper_post_wake_buffer.extend(audio_buffer) # preserve pre-roll
                             is_collecting_whisper = True
                             whisper_collect_start = time.time()
+                            capture_speech_started = False
+                            capture_last_speech = 0.0
                             
                         audio_buffer.clear()
 
@@ -330,53 +365,103 @@ async def tcp_handler(reader, writer):
                 whisper_post_wake_buffer.extend(chunk)
                 dur = len(whisper_post_wake_buffer) / 32000.0
                 tag_label = "Voice Assistant Audio" if active_model_choice == 2 else "Whisper Audio"
-                print(f'  🎙️ [Buffering {tag_label}] Mic: [{level_str}] Captured: {dur:4.2f}s / {WHISPER_CAPTURE_SEC:.1f}s', end='\r', flush=True)
+                if rms >= 0.006:
+                    capture_speech_started = True
+                    capture_last_speech = current_time
+                silence_after_speech = current_time - capture_last_speech if capture_speech_started else 0.0
+                
+                # Dynamic silence detection: Stops automatically when user finishes speaking
+                min_speech_len = 0.6 if active_model_choice == 2 else 2.0
+                inactivity_limit = 12.0 if active_model_choice == 2 else WHISPER_CAPTURE_SEC
+                capture_done = (
+                    (capture_speech_started and dur >= min_speech_len and silence_after_speech >= 0.85)
+                    or (not capture_speech_started and dur >= inactivity_limit)
+                    or (dur >= WHISPER_CAPTURE_SEC)
+                )
+                print(f'  🎙️ [Listening {tag_label}] Mic: [{level_str}] Captured: {dur:4.2f}s (max {WHISPER_CAPTURE_SEC:.0f}s)', end='\r', flush=True)
                 emit('whisper_progress', captured_s=dur, total_s=WHISPER_CAPTURE_SEC)
 
-                if (current_time - whisper_collect_start) >= WHISPER_CAPTURE_SEC:
+                if capture_done:
                     is_collecting_whisper = False
                     audio_snap = bytes(whisper_post_wake_buffer)
 
                     if active_model_choice == 2:
-                        # --- VOICE AI ASSISTANT PIPELINE (Moonshine Ultra-Fast STT) ---
+                        # --- VOICE AI ASSISTANT PIPELINE (Groq Cloud Whisper STT) ---
+                        if not capture_speech_started:
+                            print('\n[⏱️ Inactivity Timeout] No question heard. Returning to standby.\n')
+                            voice_assistant.tts.speak("Returning to standby mode. Say Khus Khus to wake me.", block=True)
+                            is_awake = False
+                            print('[+] Standby -> Listening for next wake word ("Khus Khus")...\n')
+                            set_stage('standby')
+                            audio_buffer.clear()
+                            continue
+
                         t_stt_0 = time.perf_counter()
-                        print(f'\n[*] Transcribing question with Moonshine Edge ASR ({len(audio_snap)/32000.0:.2f}s audio)...')
+                        print(f'\n[*] Transcribing question with Groq Whisper Cloud API ({len(audio_snap)/32000.0:.2f}s audio)...')
                         set_stage('transcribing', model='Assistant')
 
-                        question_text = moonshine_engine.transcribe_audio(audio_snap)
-                        stt_lat_ms = (time.perf_counter() - t_stt_0) * 1000.0
-                        print(f'[*] STT Completed in {stt_lat_ms:.1f} ms!')
+                        stt_res = groq_whisper_stt.transcribe(audio_snap)
+                        question_text = stt_res.get('text', '').strip()
+                        stt_lat_ms = stt_res.get('latency_ms', (time.perf_counter() - t_stt_0) * 1000.0)
+                        stt_engine_name = stt_res.get('engine', 'Groq Cloud Whisper')
+                        print(f'[*] STT Completed in {stt_lat_ms:.1f} ms via {stt_engine_name}!')
 
                         if not question_text:
-                            print('[-] No audible question detected. Returning to standby.\n')
+                            print('[-] No audible question detected.\n')
+                            voice_assistant.tts.speak("I didn't catch that. Please ask again, or say shutdown to exit.", block=True)
                         else:
+                            # Check for shutdown phrase
+                            q_clean = question_text.lower().replace(".", "").replace("!", "").strip()
+                            shutdown_words = ("shutdown", "shut down", "exit", "turn off", "power off", "go to sleep", "sleep now", "stop listening", "goodbye", "bye", "quit")
+                            if any(sw in q_clean for sw in shutdown_words):
+                                print('\n' + '=' * 65)
+                                print('  🛑 [SHUTDOWN DETECTED] Ending Voice Assistant conversation.')
+                                print('=' * 65)
+                                farewell = "Shutting down voice assistant. Say Khus Khus to wake me again. Goodbye!"
+                                print(f'  📝 [TEXT] Assistant Reply: "{farewell}"')
+                                print(f'  🔊 [SPEECH] Spoken aloud via TTS')
+                                print('=' * 65 + '\n')
+                                voice_assistant.tts.speak(farewell, block=True)
+                                log_transcript(f'Command: shutdown -> {farewell}', wake_detected=False, model_name='Assistant')
+                                emit('final', text=farewell, model='Assistant', latency_ms=0.0)
+                                is_awake = False
+                                print('[+] Standby -> Listening for next wake word ("Khus Khus")...\n')
+                                set_stage('standby')
+                                audio_buffer.clear()
+                                continue
+
                             print('\n' + '=' * 65)
-                            print('              🎙️ VOICE ASSISTANT QUERY')
+                            print('              🎙️ VOICE ASSISTANT (TEXT & SPEECH)')
                             print('=' * 65)
-                            print(f'  User Asked : "{question_text}"')
-                            print(f'  STT Latency: {stt_lat_ms:.1f} ms')
+                            print(f'  📝 [TEXT] User Query     : "{question_text}"')
+                            print(f'  ⏱️ [STT] Latency         : {stt_lat_ms:.1f} ms ({stt_engine_name})')
                             log_transcript(f'Question: {question_text} (STT: {stt_lat_ms:.1f}ms)', wake_detected=False, model_name='User')
                             emit('final', text=question_text, model='User', latency_ms=stt_lat_ms)
 
                             set_stage('thinking', model='Assistant')
-                            assistant_res = voice_assistant.process_command_text(question_text)
+                            assistant_res = voice_assistant.process_command_text(question_text, block_speech=True)
                             answer_text = assistant_res.get('response_text', '')
                             lat = assistant_res.get('latency_ms', 0.0)
                             tool_used = assistant_res.get('tool_used')
 
-                            print(f'  Answer     : "{answer_text}"')
+                            print(f'  📝 [TEXT] Assistant Reply: "{answer_text}"')
                             if tool_used:
-                                print(f'  Tool Called: {tool_used}')
-                            print(f'  Groq Time  : {lat:.1f} ms')
+                                print(f'  ⚙️ [TOOL] Action Executed: {tool_used}')
+                            print(f'  ⏱️ [GROQ] Brain Latency  : {lat:.1f} ms')
+                            print(f'  🔊 [SPEECH] Spoken aloud via TTS')
                             print('=' * 65 + '\n')
 
                             log_transcript(f'Answer: {answer_text} (Latency: {lat:.1f}ms)', wake_detected=False, model_name='Assistant')
                             emit('final', text=answer_text, model='Assistant', latency_ms=lat)
 
-                        # Return to standby
-                        is_awake = False
-                        print('[+] Standby -> Listening for next wake word ("Khus Khus") from ESP32...\n')
-                        set_stage('standby')
+                        # --- MULTI-TURN CONVERSATION: STAY IN CONVERSATION MODE FOR NEXT QUESTION ---
+                        print('[💬 Conversation Active] Still listening for your next question... (Say "shutdown" to stop)\n')
+                        whisper_post_wake_buffer.clear()
+                        is_collecting_whisper = True
+                        whisper_collect_start = time.time()
+                        capture_speech_started = False
+                        capture_last_speech = 0.0
+                        set_stage('listening', model='Assistant')
 
                     else:
                         # --- WHISPER TRANSCRIPTION PIPELINE ---
@@ -425,7 +510,7 @@ async def tcp_handler(reader, writer):
             print(f'\r[{ts}] 🎯 [TRANSCRIPT]: "{moonshine_engine.last_partial_text}" (Flushed on Disconnect)           ')
             log_transcript(moonshine_engine.last_partial_text, wake_detected=False, model_name='Moonshine')
             emit('final', text=moonshine_engine.last_partial_text, model='Moonshine', flushed=True)
-        print(f'\n[-] ESP32 Disconnected from {client_ip}.\n')
+        print(f'\n[-] Audio client disconnected from {client_ip}.\n')
         live_state['device'] = None
         emit('device_disconnected', client=client_ip)
         set_stage('waiting')
@@ -442,24 +527,45 @@ async def main():
     port = 8766
     server = await asyncio.start_server(tcp_handler, host, port)
 
-    async with serve(dashboard_handler, DASHBOARD_HOST, DASHBOARD_PORT):
-        print('=' * 65)
-        print(f'   ASR & KWS Server Running on {host}:{port}')
-        print(f'   Live Dashboard Feed: ws://{DASHBOARD_HOST}:{DASHBOARD_PORT} (open dashboard/server.html)')
-        print(f'   Trained Wake Model : KhusKhus-KWS (best_model.pth)')
-        print(f'   Operating Modes    : [1] Moonshine Streaming ASR  [2] Voice AI Assistant (Groq)  [3] Whisper Turbo')
-        print(f'   Post-Wake Mode     : {ASR_MODE}')
-        print(f'   Ready and waiting for ESP32 connection...')
-        print('=' * 65 + '\n')
+    mic_client = None
+    if AUDIO_SOURCE == 'laptop':
+        client_script = PROJECT_ROOT / 'test_client.py'
+        print('[*] Starting the laptop microphone client...')
+        mic_client = await asyncio.create_subprocess_exec(
+            sys.executable, str(client_script), '--host', '127.0.0.1', '--port', str(port)
+        )
 
-        async with server:
-            await server.serve_forever()
+    try:
+        async with serve(dashboard_handler, DASHBOARD_HOST, DASHBOARD_PORT):
+            print('=' * 65)
+            print(f'   ASR & KWS Server Running on {host}:{port}')
+            print(f'   Live Dashboard Feed: ws://{DASHBOARD_HOST}:{DASHBOARD_PORT} (open dashboard/server.html)')
+            print(f'   Trained Wake Model : KhusKhus-KWS')
+            print(f'   Operating Modes    : [1] Moonshine Streaming ASR  [2] Voice AI Assistant (Groq)  [3] Whisper Turbo')
+            print(f'   Post-Wake Mode     : {ASR_MODE}')
+            print(f'   Audio source       : {AUDIO_SOURCE}')
+            print(f'   Ready and waiting for audio...')
+            print('=' * 65 + '\n')
+
+            async with server:
+                await server.serve_forever()
+    finally:
+        if mic_client is not None and mic_client.returncode is None:
+            mic_client.terminate()
+            try:
+                await asyncio.wait_for(mic_client.wait(), timeout=3)
+            except asyncio.TimeoutError:
+                mic_client.kill()
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='ESP32 KWS + ASR + Voice Assistant streaming server')
-    parser.add_argument('--mode', '--asr', dest='asr', choices=['ask', 'moonshine', 'assistant', 'whisper'], default='ask',
-                        help='Operating mode after wake word (default: ask in the terminal)')
-    ASR_MODE = parser.parse_args().asr
+    parser.add_argument('--mode', '--asr', dest='asr', choices=['ask', 'moonshine', 'assistant', 'whisper'], default=os.environ.get('DEFAULT_ASR_MODE', 'ask'),
+                        help='Operating mode after wake word (default: choose at startup)')
+    parser.add_argument('--source', choices=['laptop', 'esp32'], default='laptop',
+                        help='Microphone source. Laptop starts automatically; choose esp32 to wait for the board.')
+    args = parser.parse_args()
+    AUDIO_SOURCE = args.source
+    ASR_MODE = choose_startup_mode() if args.asr == 'ask' else args.asr
     try:
         asyncio.run(main())
     except KeyboardInterrupt:
