@@ -237,12 +237,24 @@ def choose_startup_mode() -> str:
         print('Please enter 1, 2, or 3.\n')
 
 
+def _speak_wake_greeting_sync() -> bool:
+    """Speaks the wake confirmation aloud in a worker thread while TCP reader drains audio."""
+    voice_assistant.tts.speak('Yes, I am listening.', block=True)
+    return False
+
+
 def _run_va_turn_sync(audio_snap: bytes) -> bool:
     """
     Runs Voice Assistant STT (Groq Whisper) -> Brain (Groq LLM + Tools) -> TTS (Speech)
     in a worker thread so the async TCP reader stays unblocked and drains TTS echo.
     Returns True when a shutdown command is spoken so the server returns to wake standby.
     """
+    # Strip INMP441 hardware DC offset before sending WAV to Groq Whisper
+    pcm_np = np.frombuffer(audio_snap, dtype=np.int16).astype(np.float32)
+    if len(pcm_np) > 0:
+        pcm_np = np.clip(pcm_np - np.mean(pcm_np), -32768.0, 32767.0).astype(np.int16)
+        audio_snap = pcm_np.tobytes()
+
     t_stt_0 = time.perf_counter()
     print(f'\n[*] Transcribing question with Groq Whisper Cloud API ({len(audio_snap)/32000.0:.2f}s audio)...')
     set_stage('transcribing', model='Assistant')
@@ -317,6 +329,13 @@ async def tcp_handler(reader, writer):
         await writer.wait_closed()
         return
 
+    sock = writer.get_extra_info('socket')
+    if sock is not None:
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except Exception:
+            pass
+
     device_label = 'ESP32 Microphone (INMP441)' if client_ip not in ('127.0.0.1', 'localhost') else 'Laptop Microphone'
     print('=' * 65)
     print(f'[+] Connected Device : {device_label}')
@@ -382,9 +401,14 @@ async def tcp_handler(reader, writer):
 
             current_time = time.time()
 
-            # Visual Audio Level Meter (Safe ASCII)
+            # Visual Audio Level Meter (AC-coupled RMS removes INMP441 hardware DC offset)
             samples_np = np.frombuffer(chunk, dtype=np.int16)
-            rms = np.sqrt(np.mean((samples_np.astype(np.float32) / 32768.0)**2)) if len(samples_np) > 0 else 0
+            if len(samples_np) > 0:
+                samples_f = samples_np.astype(np.float32) / 32768.0
+                samples_ac = samples_f - np.mean(samples_f)
+                rms = float(np.sqrt(np.mean(samples_ac ** 2)))
+            else:
+                rms = 0.0
             meter_bars = int(min(10, rms * 50))
             level_str = '#' * meter_bars + '-' * (10 - meter_bars)
 
@@ -471,7 +495,7 @@ async def tcp_handler(reader, writer):
                             is_collecting_whisper = True
                             capture_speech_started = False
                             capture_last_speech = 0.0
-                            assistant_cooldown_until = current_time + 0.15
+                            assistant_task = asyncio.create_task(asyncio.to_thread(_speak_wake_greeting_sync))
                         else:
                             print(f'\n[+] Whisper Large-v3-Turbo Selected! Buffering command speech ({WHISPER_CAPTURE_SEC}s)...')
                             set_stage('listening', model='Whisper')
@@ -530,8 +554,8 @@ async def tcp_handler(reader, writer):
                 if current_time < assistant_cooldown_until:
                     continue
 
-                speech_thresh = min(0.05, max(0.012, va_noise_floor * 2.4))
-                silence_thresh = min(0.03, max(0.008, va_noise_floor * 1.6))
+                speech_thresh = min(0.035, max(0.010, va_noise_floor * 2.2))
+                silence_thresh = min(0.020, max(0.007, va_noise_floor * 1.4))
 
                 if not capture_speech_started:
                     # Wait indefinitely for next question while keeping a rolling 0.5s pre-roll buffer
@@ -562,8 +586,8 @@ async def tcp_handler(reader, writer):
 
                     print(f'  🔴 [Recording Question] Mic: [{level_str}] Spoken: {dur:4.2f}s | Pause: {silence_after_speech:3.2f}s', end='\r', flush=True)
 
-                    # Search & answer immediately once user stops speaking (~0.85s silence)
-                    speech_done = (dur >= 0.8 and silence_after_speech >= 0.85) or (dur >= 45.0)
+                    # Search & answer immediately once user stops speaking (~0.75s silence; max 20s per utterance)
+                    speech_done = (dur >= 0.7 and silence_after_speech >= 0.75) or (dur >= 20.0)
                     if speech_done:
                         is_collecting_whisper = False
                         audio_snap = bytes(whisper_post_wake_buffer)

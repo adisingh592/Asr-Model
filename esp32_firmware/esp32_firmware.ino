@@ -79,6 +79,7 @@ void loop() {
     Serial.println(SERVER_PORT);
 
     if (client.connect(SERVER_IP, SERVER_PORT)) {
+      client.setNoDelay(true); // Disable Nagle's algorithm for real-time low-latency audio streaming
       Serial.println("[+] Connected! High-clarity audio streaming active...");
     } else {
       Serial.println("[-] Connection failed. Retrying in 2 seconds...");
